@@ -55,7 +55,14 @@ int main(int argc, char* argv[]) {
                 perror("PTRACE_GETREGS");
                 break;
             }
+
+            // Displays the hex of the address from rip. 
             std::cout << std::hex << std::uppercase << regs.rip << '\n';
+
+            // Gathers the virtual page number location
+            std::uint64_t virtual_page_num = regs.rip >> PAGE_SHIFT;
+
+            std::cout << "Virtual: " << virtual_page_num << '\n';
 
             if (ptrace((__ptrace_request) PTRACE_SINGLESTEP, ch_pid, nullptr, nullptr) == -1) {
                 perror("PTRACE_SINGLESTEP");
