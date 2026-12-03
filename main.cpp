@@ -3,17 +3,162 @@
 #include <unistd.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
-#include <sys/errno.h>
 #include <linux/ptrace.h>
 #include <sys/user.h>
+
 #include <cstdint>
+#include <climits>
 #include <cstdlib>
-#include <cstring>
+#include <deque>
+#include <list>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
-int main(int argc, char* argv[]) {
-    std::string policy = "fifo";
+class PagePolicy {
+public:
+    explicit PagePolicy(int capacity) : capacity_(capacity) {}
+    virtual ~PagePolicy() = default;
+
+    virtual bool reference(std::uint64_t page) = 0;
+
+protected:
+    int capacity_;
+};
+
+class FIFO : public PagePolicy {
+public:
+    explicit FIFO(int capacity) : PagePolicy(capacity) {}
+
+    bool reference(std::uint64_t page) override {
+        if (resident_.find(page) != resident_.end())
+            return false;
+        if (frames_.size() == static_cast<std::size_t>(capacity_)) {
+            resident_.erase(frames_.front());
+            frames_.pop_front();
+        }
+        frames_.push_back(page);
+        resident_.insert(page);
+        return true;
+    }
+
+private:
+    std::deque<std::uint64_t> frames_;
+    std::unordered_set<std::uint64_t> resident_;
+};
+
+class LRU : public PagePolicy {
+public:
+    explicit LRU(int capacity) : PagePolicy(capacity) {}
+
+    bool reference(std::uint64_t page) override {
+        auto found = recent_.find(page);
+        if (found != recent_.end()) {
+            frame_order_.splice(frame_order_.begin(), frame_order_, found->second);
+            return false;
+        }
+        if (frame_order_.size() == static_cast<std::size_t>(capacity_)) {
+            std::uint64_t least_recent = frame_order_.back();
+            frame_order_.pop_back();
+            recent_.erase(least_recent);
+        }
+        frame_order_.push_front(page);
+        recent_[page] = frame_order_.begin();
+        return true;
+    }
+
+private:
+    using PageList = std::list<std::uint64_t>;
+    PageList frame_order_;
+    std::unordered_map<std::uint64_t, PageList::iterator> recent_;
+};
+
+class Clock : public PagePolicy {
+public:
+    explicit Clock(int capacity) : PagePolicy(capacity), frames_(capacity), used_(capacity, false) {}
+
+    bool reference(std::uint64_t page) override {
+        for (int i = 0; i < capacity_; ++i) {
+            if (resident_.find(frames_[i]) != resident_.end() && frames_[i] == page) {
+                used_[i] = true;
+                return false;
+            }
+        }
+
+        while (true) {
+            if (frames_[hand_] == 0 && resident_.find(0) == resident_.end()) {
+                frames_[hand_] = page;
+                used_[hand_] = true;
+                resident_.insert(page);
+                hand_ = (hand_ + 1) % capacity_;
+                return true;
+            }
+            if (!used_[hand_]) {
+                resident_.erase(frames_[hand_]);
+                frames_[hand_] = page;
+                used_[hand_] = true;
+                resident_.insert(page);
+                hand_ = (hand_ + 1) % capacity_;
+                return true;
+            }
+            used_[hand_] = false;
+            hand_ = (hand_ + 1) % capacity_;
+        }
+    }
+
+private:
+    std::vector<std::uint64_t> frames_;
+    std::vector<bool> used_;
+    std::unordered_set<std::uint64_t> resident_;
+    int hand_ = 0;
+};
+
+class LFU : public PagePolicy {
+public:
+    explicit LFU(int capacity) : PagePolicy(capacity) {}
+
+    bool reference(std::uint64_t page) override {
+        auto found = frequencies_.find(page);
+        if (found != frequencies_.end()) {
+            ++found->second;
+            return false;
+        }
+
+        if (frequencies_.size() == static_cast<std::size_t>(capacity_)) {
+            std::uint64_t least_used = 0;
+            unsigned long least_count = ULONG_MAX;
+            unsigned long oldest_reference = ULONG_MAX;
+            for (const auto &entry : frequencies_) {
+                if (entry.second < least_count ||
+                    (entry.second == least_count && last_reference_[entry.first] < oldest_reference)) {
+                    least_used = entry.first;
+                    least_count = entry.second;
+                    oldest_reference = last_reference_[entry.first];
+                }
+            }
+            frequencies_.erase(least_used);
+            last_reference_.erase(least_used);
+        }
+
+        frequencies_[page] = 1;
+        last_reference_[page] = ++reference_count_;
+        return true;
+    }
+
+private:
+    std::unordered_map<std::uint64_t, unsigned long> frequencies_;
+    std::unordered_map<std::uint64_t, unsigned long> last_reference_;
+    unsigned long reference_count_ = 0;
+};
+
+static void print_usage() {
+    std::cout << "Usage: ./vmtrace [-p fifo|lru|clock|lfu] [-n NNNN] [-v|-q]"
+                 " executable [tracee arguments...]\n";
+}
+
+int main(int argc, char *argv[]) {
+    std::string policy_name = "fifo";
     int max_pages = 10;
     bool verbose = false;
     bool quiet = false;
@@ -31,10 +176,10 @@ int main(int argc, char* argv[]) {
                 std::cerr << "-p requires fifo, lru, clock, or lfu\n";
                 return 1;
             }
-            policy = argv[i];
-            if (policy != "fifo" && policy != "lru" &&
-                policy != "clock" && policy != "lfu") {
-                std::cerr << "Invalid policy: " << policy << '\n';
+            policy_name = argv[i];
+            if (policy_name != "fifo" && policy_name != "lru" &&
+                policy_name != "clock" && policy_name != "lfu") {
+                std::cerr << "Invalid policy: " << policy_name << '\n';
                 return 1;
             }
         } else if (arg == "-n") {
@@ -54,11 +199,11 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-q") {
             quiet = true;
         } else if (arg == "-h" || arg == "--help") {
-            std::cout << "Usage: ./vmtrace [-p fifo|lru|clock|lfu] [-n NNNN] [-v|-q]"
-                         " executable [tracee arguments...]\n";
+            print_usage();
             return 0;
         } else if (arg[0] == '-') {
             std::cerr << "Unknown vmtrace option: " << arg << '\n';
+            print_usage();
             return 1;
         } else {
             tracee_arg = i;
@@ -71,96 +216,125 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    (void)policy;
-    (void)max_pages;
-
-    std::vector<char*> tracee_args;
+    std::vector<char *> tracee_args;
     if (tracee_arg < argc) {
         for (int i = tracee_arg; i < argc; ++i)
             tracee_args.push_back(argv[i]);
     } else {
-        char short_loop[] = "./short-loop";
+        static char short_loop[] = "./short-loop";
         tracee_args.push_back(short_loop);
     }
     tracee_args.push_back(nullptr);
 
-    pid_t ch_pid = fork();
-    if (ch_pid == 0) {
-        // Tell parent to trace this process
-        ptrace(static_cast<__ptrace_request>(PTRACE_TRACEME), getpid(), nullptr, nullptr);
-        raise(SIGSTOP); // stop myself so the parent can start tracing
+    PagePolicy *policy = nullptr;
+    if (policy_name == "fifo")
+        policy = new FIFO(max_pages);
+    else if (policy_name == "lru")
+        policy = new LRU(max_pages);
+    else if (policy_name == "clock")
+        policy = new Clock(max_pages);
+    else
+        policy = new LFU(max_pages);
+
+    pid_t child = fork();
+    if (child == -1) {
+        perror("fork");
+        delete policy;
+        return 1;
+    }
+    if (child == 0) {
+        if (ptrace(static_cast<__ptrace_request>(PTRACE_TRACEME), 0, nullptr, nullptr) == -1) {
+            perror("PTRACE_TRACEME");
+            _exit(1);
+        }
+        raise(SIGSTOP);
         execvp(tracee_args[0], tracee_args.data());
         perror("execvp");
         _exit(1);
-    } else {
-        // Wait for the child to stop before starting instruction tracing
-        int status;
-        if (waitpid(ch_pid, &status, 0) == -1) {
-            perror("waitpid before tracing");
-            return 1;
-        }
-        if (ptrace((__ptrace_request) PTRACE_SETOPTIONS, ch_pid, nullptr,
-                   (void*)(uintptr_t)PTRACE_O_TRACESYSGOOD) == -1) {
-            perror("PTRACE_SETOPTIONS");
-            return 1;
-        }
-
-        // Start executing the child one instruction at a time.
-        if (ptrace((__ptrace_request) PTRACE_SINGLESTEP, ch_pid, nullptr, nullptr) == -1) {
-            perror("PTRACE_SINGLESTEP");
-            return 1;
-        }
-        
-        // Continue executing in the while loop.
-        std::uint64_t previous_page = 0;
-        bool have_previous_page = false;
-        std::uint64_t memory_references = 0;
-        while (true) {
-            pid_t who = waitpid(ch_pid, &status, 0);
-            if (who == -1) {
-                perror("waitpid while tracing");
-                break;
-            }
-            if (WIFEXITED(status) || WIFSIGNALED(status))
-                break;
-            if (!WIFSTOPPED(status))
-                continue;
-
-            user_regs_struct regs;
-            if (ptrace((__ptrace_request) PTRACE_GETREGS, ch_pid, nullptr, &regs) == -1) {
-                perror("PTRACE_GETREGS");
-                break;
-            }
-
-            ++memory_references;
-            std::uint64_t virtual_page_num = regs.rip >> PAGE_SHIFT;
-            bool page_changed = !have_previous_page ||
-                                virtual_page_num != previous_page;
-
-            if (!quiet) {
-                if (verbose) {
-                    std::cout << '[' << memory_references << "/0] at "
-                              << std::hex << regs.rip;
-                    if (page_changed)
-                        std::cout << " Page " << virtual_page_num;
-                    std::cout << std::dec << '\n';
-                } else if (page_changed) {
-                    std::cout << '[' << memory_references << "/0] at "
-                              << std::hex << regs.rip
-                              << " Page " << virtual_page_num
-                              << std::dec << '\n';
-                }
-            }
-
-            previous_page = virtual_page_num;
-            have_previous_page = true;
-
-            if (ptrace((__ptrace_request) PTRACE_SINGLESTEP, ch_pid, nullptr, nullptr) == -1) {
-                perror("PTRACE_SINGLESTEP");
-                break;
-            }
-        }
-        std::cout << std::dec << "From Parent" << std::endl;
     }
-    return 0;
+
+    int status;
+    if (waitpid(child, &status, 0) == -1) {
+        perror("waitpid before tracing");
+        delete policy;
+        return 1;
+    }
+    if (ptrace(static_cast<__ptrace_request>(PTRACE_SETOPTIONS), child, nullptr,
+               reinterpret_cast<void *>(PTRACE_O_TRACESYSGOOD)) == -1) {
+        perror("PTRACE_SETOPTIONS");
+        delete policy;
+        return 1;
+    }
+    if (ptrace(static_cast<__ptrace_request>(PTRACE_SINGLESTEP), child, nullptr, nullptr) == -1) {
+        perror("PTRACE_SINGLESTEP");
+        delete policy;
+        return 1;
+    }
+
+    std::uint64_t memory_references = 0;
+    std::uint64_t page_faults = 0;
+    std::uint64_t previous_page = 0;
+    bool have_previous_page = false;
+
+    while (true) {
+        pid_t who = waitpid(child, &status, 0);
+        if (who == -1) {
+            perror("waitpid while tracing");
+            break;
+        }
+        if (WIFEXITED(status) || WIFSIGNALED(status))
+            break;
+        if (!WIFSTOPPED(status))
+            continue;
+
+        user_regs_struct regs;
+        if (ptrace(static_cast<__ptrace_request>(PTRACE_GETREGS), child, nullptr, &regs) == -1) {
+            perror("PTRACE_GETREGS");
+            break;
+        }
+
+        ++memory_references;
+        std::uint64_t virtual_address = regs.rip;
+        std::uint64_t page_number = virtual_address >> PAGE_SHIFT;
+        bool page_changed = !have_previous_page || page_number != previous_page;
+        bool fault = policy->reference(page_number);
+        if (fault)
+            ++page_faults;
+
+        if (quiet) {
+            if (fault)
+                std::cout << "Page Fault #" << page_faults
+                          << " at " << std::hex << page_number << std::dec << '\n';
+        } else if (verbose) {
+            std::cout << '[' << memory_references << '/' << page_faults << "] at "
+                      << std::hex << std::uppercase << virtual_address;
+            if (page_changed)
+                std::cout << " Page " << page_number;
+            std::cout << std::nouppercase << std::dec << '\n';
+        } else if (page_changed) {
+            std::cout << '[' << memory_references << '/' << page_faults << "] at "
+                      << std::hex << std::uppercase << virtual_address
+                      << " Page " << page_number
+                      << std::nouppercase << std::dec << '\n';
+        }
+
+        previous_page = page_number;
+        have_previous_page = true;
+
+        if (ptrace(static_cast<__ptrace_request>(PTRACE_SINGLESTEP), child, nullptr, nullptr) == -1) {
+            perror("PTRACE_SINGLESTEP");
+            break;
+        }
+    }
+
+    double percent = memory_references == 0
+                         ? 0.0
+                         : 100.0 * static_cast<double>(page_faults) / memory_references;
+    std::cout << "Page Allocation: " << max_pages
+              << ", RefCount: " << memory_references
+              << ", Page Faults: " << page_faults
+              << " (" << std::fixed << std::setprecision(4) << percent << "%)\n";
+
+    delete policy;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 0;
 }
